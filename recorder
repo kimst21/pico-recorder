@@ -1,0 +1,393 @@
+# ============================================================
+# MicroPython 오디오 녹음/재생 시스템
+# ============================================================
+
+# 1. 필수 라이브러리 임포트
+import machine      # 하드웨어 제어 (GPIO, SPI 등)
+import sdcard       # SD 카드 인터페이스
+import uos          # 파일 시스템 운영 (마운트, 파일读写)
+import time         # 시간 지연 및 측정
+import struct       # 바이너리 데이터 패킹/언패킹 (WAV 헤더 생성)
+import gc           # 가비지 컬렉터 (메모리 관리)
+from machine import I2S, Pin  # I2S 오디오 인터페이스, GPIO 핀 제어
+
+# ============================================================
+# SD 카드 SPI 핀 설정
+# ============================================================
+# CS (Chip Select) - GPIO17, 출력 모드
+cs = machine.Pin(17, machine.Pin.OUT)
+
+# SPI 버스 0 초기화
+spi = machine.SPI(0,                    # SPI 버스 번호 0
+                  baudrate=1000000,     # 통신 속도 1MHz
+                  polarity=0,           # 클럭 극성 (CPOL=0)
+                  phase=0,              # 클럭 위상 (CPHA=0)
+                  bits=8,               # 8비트 데이터 전송
+                  firstbit=machine.SPI.MSB,  # 최상위 비트 우선
+                  sck=machine.Pin(18),  # SCK (Serial Clock) - GPIO18
+                  mosi=machine.Pin(19), # MOSI (Master Out Slave In) - GPIO19
+                  miso=machine.Pin(16)) # MISO (Master In Slave Out) - GPIO16
+
+# ============================================================
+# I2S 오디오 인터페이스 핀 설정
+# ============================================================
+# 마이크 (INMP441) - I2S 수신 모드
+MIC_I2S_ID = 0                     # I2S 버스 ID 0
+mic_sck_pin = Pin(6)               # 비트 클럭 (BCLK) - GPIO6
+mic_ws_pin = Pin(7)                # 워드 셀렉트 (LRCLK) - GPIO7
+mic_sd_pin = Pin(12)               # 시리얼 데이터 (DOUT) - GPIO12
+
+# 스피커 (MAX98357) - I2S 송신 모드
+SPK_I2S_ID = 1                     # I2S 버스 ID 1
+spk_sck_pin = Pin(10)              # 비트 클럭 (BCLK) - GPIO10
+spk_ws_pin = Pin(11)               # 워드 셀렉트 (LRC) - GPIO11
+spk_sd_pin = Pin(13)               # 시리얼 데이터 (DIN) - GPIO13
+
+# ============================================================
+# 버튼 및 LED 설정
+# ============================================================
+button = Pin(27, Pin.IN, Pin.PULL_UP)  # 버튼: GPIO27, 입력, 내부 풀업 저항
+                                         # LOW(0) = 눌림, HIGH(1) = 안눌림
+
+# LED (상태 표시) - GPIO25, 출력 모드
+try:
+    led = Pin(25, Pin.OUT)  # GPIO25 사용 (스피커 GPIO11과 충돌 방지)
+except:
+    led = None  # LED가 없으면 무시
+
+def set_led(state):
+    """LED 상태 설정 (녹음/재생 중 켜짐)"""
+    if led:
+        led.value(state)
+
+# ============================================================
+# 오디오 파라미터 설정
+# ============================================================
+SAMPLE_RATE = 16000      # 샘플링 레이트: 16kHz (음질과 메모리의 균형)
+BITS = 16                # 비트 깊이: 16-bit (CD 음질)
+CHANNELS = 1             # 채널 수: 1 (모노)
+VOLUME_BOOST = 10        # 볼륨 증폭 배율 (10배)
+MAX_SECONDS = 10         # 최대 녹음 시간: 10초
+
+# ============================================================
+# WAV 파일 헤더 생성 함수
+# ============================================================
+def create_wav_header(sample_rate, bits, channels, num_samples):
+    """
+    WAV 파일 헤더를 생성합니다.
+    WAV 파일 구조: [44바이트 헤더] + [오디오 데이터]
+    
+    매개변수:
+        sample_rate: 샘플링 레이트 (Hz)
+        bits: 비트 깊이 (8, 16, 24, 32)
+        channels: 채널 수 (1=모노, 2=스테레오)
+        num_samples: 총 샘플 수
+    
+    반환값:
+        44바이트 WAV 헤더 (bytes 객체)
+    """
+    # 오디오 데이터 관련 계산
+    byte_rate = sample_rate * channels * (bits // 8)      # 초당 바이트 수
+    block_align = channels * (bits // 8)                  # 블록 정렬 크기
+    data_size = num_samples * channels * (bits // 8)      # 데이터 크기 (바이트)
+    file_size = 36 + data_size                            # 전체 파일 크기
+    
+    # RIFF 청크: "RIFF" + 파일크기 + "WAVE"
+    header = b'RIFF' + struct.pack('<I', file_size) + b'WAVE'
+    
+    # fmt 청크: "fmt " + 청크크기(16) + 오디오포맷(1=PCM) + 채널수 + 샘플레이트 + ...
+    header += b'fmt ' + struct.pack('<I', 16)             # fmt 청크 헤더
+    header += struct.pack('<H', 1)                        # 오디오 포맷 (1=PCM)
+    header += struct.pack('<H', channels)                 # 채널 수
+    header += struct.pack('<I', sample_rate)              # 샘플링 레이트
+    header += struct.pack('<I', byte_rate)                # 바이트 레이트
+    header += struct.pack('<H', block_align)              # 블록 정렬
+    header += struct.pack('<H', bits)                     # 비트 깊이
+    
+    # data 청크: "data" + 데이터크기
+    header += b'data' + struct.pack('<I', data_size)
+    
+    return header
+
+# ============================================================
+# 볼륨 증폭 함수
+# ============================================================
+def simple_boost(audio_data, boost_factor):
+    """
+    16-bit 오디오 데이터의 볼륨을 증폭합니다.
+    
+    매개변수:
+        audio_data: 원본 오디오 데이터 (bytearray)
+        boost_factor: 증폭 배율 (1=원본, 2=2배, 4=4배 등)
+    
+    반환값:
+        증폭된 오디오 데이터 (bytearray)
+    """
+    if boost_factor == 1:
+        return audio_data  # 증폭 불필요
+    
+    result = bytearray(len(audio_data))  # 결과 저장용 버퍼
+    
+    # 2바이트(16비트)씩 처리
+    for i in range(0, len(audio_data), 2):
+        # 리틀 엔디안으로 16비트 샘플 읽기
+        # 예: audio_data[i]=0x34, audio_data[i+1]=0x12 → 0x1234
+        sample = audio_data[i] | (audio_data[i+1] << 8)
+        
+        # 부호 있는 16비트 값으로 변환 (-32768 ~ 32767)
+        if sample >= 32768:
+            sample = sample - 65536
+        
+        # 볼륨 증폭
+        sample = sample * boost_factor
+        
+        # 클리핑 (오버플로우 방지, -32768 ~ 32767 범위 유지)
+        if sample > 32767:
+            sample = 32767
+        elif sample < -32768:
+            sample = -32768
+        
+        # 다시 부호 없는 16비트로 변환
+        if sample < 0:
+            sample = sample + 65536
+        
+        # 리틀 엔디안으로 저장
+        result[i] = sample & 0xFF        # 하위 바이트
+        result[i+1] = (sample >> 8) & 0xFF  # 상위 바이트
+    
+    return result
+
+# ============================================================
+# SD 카드 초기화 함수
+# ============================================================
+def init_sd_card():
+    """
+    SD 카드를 초기화하고 /sd 디렉토리에 마운트합니다.
+    
+    반환값:
+        성공: True, 실패: False
+    """
+    try:
+        # SD 카드 객체 생성
+        sd = sdcard.SDCard(spi, cs)
+        
+        # FAT 파일 시스템 생성
+        vfs = uos.VfsFat(sd)
+        
+        # /sd에 마운트 (이미 마운트되어 있으면 무시)
+        uos.mount(vfs, "/sd")
+        return True
+    except Exception as e:
+        print("SD init fail:", e)
+        return False
+
+# ============================================================
+# 메모리 상태 확인 함수
+# ============================================================
+def get_free_memory():
+    """
+    현재 사용 가능한 RAM 메모리를 반환합니다.
+    gc.collect()로 쓰레기 메모리를 먼저 정리합니다.
+    """
+    gc.collect()  # 사용되지 않는 메모리 정리
+    return gc.mem_free()  # 여유 메모리 크기 (바이트)
+
+# ============================================================
+# 녹음 및 재생 메인 함수
+# ============================================================
+def record_and_play():
+    """
+    버튼을 누르는 동안 녹음하고, 버튼을 떼면 저장 후 재생합니다.
+    """
+    # 메모리 정리 및 여유 메모리 확인
+    gc.collect()
+    free_mem = get_free_memory()
+    
+    # 사용 가능한 메모리의 80%만 사용 (시스템 안정성 확보)
+    # 최대 녹음 크기 = 제한시간(MAX_SECONDS) 또는 여유메모리의 80% 중 작은 값
+    max_bytes = min(SAMPLE_RATE * MAX_SECONDS * 2, int(free_mem * 0.8))
+    max_seconds = max_bytes // (SAMPLE_RATE * 2)
+    
+    # LED 켜기 (녹음 중 표시)
+    set_led(True)
+    
+    # 버퍼 설정
+    buffer_size = 1024      # 1KB 읽기 버퍼
+    audio_buffer = bytearray()  # 오디오 데이터 저장소
+    
+    print(f"\nRecording (max {max_seconds} sec)...")
+    print("Press button to stop")
+    
+    try:
+        # ========================================
+        # I2S 마이크 초기화 (수신 모드)
+        # ========================================
+        mic = I2S(MIC_I2S_ID, 
+                  sck=mic_sck_pin,      # 비트 클럭 핀
+                  ws=mic_ws_pin,        # 워드 셀렉트 핀
+                  sd=mic_sd_pin,        # 데이터 핀
+                  mode=I2S.RX,          # 수신 모드 (마이크)
+                  bits=BITS,            # 16비트
+                  format=I2S.MONO,      # 모노
+                  rate=SAMPLE_RATE,     # 16kHz
+                  ibuf=4096)            # 내부 버퍼 4KB
+        
+        # 샘플 저장용 버퍼
+        samples = bytearray(buffer_size)
+        last_sec = 0
+        start_time = time.ticks_ms()  # 녹음 시작 시간
+        
+        # ========================================
+        # 녹음 루프: 버튼이 눌려있는 동안 계속
+        # ========================================
+        while button.value() == 0 and len(audio_buffer) < max_bytes:
+            # I2S에서 데이터 읽기
+            num_read = mic.readinto(samples)
+            if num_read > 0:
+                # 읽은 데이터를 버퍼에 추가
+                audio_buffer.extend(samples[:num_read])
+            
+            # 진행 상황 표시 (1초마다)
+            elapsed = (time.ticks_diff(time.ticks_ms(), start_time) // 1000)
+            if elapsed > last_sec:
+                last_sec = elapsed
+                print(f"{elapsed}s", end=' ')
+        
+        # 마이크 정리
+        mic.deinit()
+        
+    except Exception as e:
+        print(f"\nI2S error: {e}")
+        set_led(False)
+        return
+    
+    # 녹음된 데이터 확인
+    if len(audio_buffer) == 0:
+        print("\nNo data recorded")
+        set_led(False)
+        return
+    
+    # 실제 녹음 시간 계산 (소수점 첫째 자리까지)
+    actual_seconds = len(audio_buffer) // (SAMPLE_RATE * 2)
+    remainder = (len(audio_buffer) % (SAMPLE_RATE * 2)) * 10 // (SAMPLE_RATE * 2)
+    print(f"\nRecorded {actual_seconds}.{remainder} sec")
+    print("Processing...")
+    
+    # ========================================
+    # 볼륨 증폭 적용
+    # ========================================
+    if VOLUME_BOOST > 1:
+        audio_buffer = simple_boost(audio_buffer, VOLUME_BOOST)
+    
+    # ========================================
+    # WAV 파일로 저장
+    # ========================================
+    try:
+        with open("/sd/record.wav", "wb") as f:
+            # 1. 임시로 44바이트 공간 확보 (헤더 자리)
+            f.write(b'\x00' * 44)
+            
+            # 2. 오디오 데이터 쓰기
+            f.write(audio_buffer)
+            
+            # 3. 파일 처음으로 돌아가서 헤더 쓰기
+            f.seek(0)
+            num_samples_written = len(audio_buffer) // (CHANNELS * (BITS // 8))
+            header = create_wav_header(SAMPLE_RATE, BITS, CHANNELS, num_samples_written)
+            f.write(header)
+            
+        print("Saved to /sd/record.wav")
+    except Exception as e:
+        print(f"Save error: {e}")
+        set_led(False)
+        return
+    
+    # ========================================
+    # 저장된 파일 재생
+    # ========================================
+    print("Playing...")
+    try:
+        # I2S 스피커 초기화 (송신 모드)
+        speaker = I2S(SPK_I2S_ID, 
+                      sck=spk_sck_pin,   # 비트 클럭 핀
+                      ws=spk_ws_pin,     # 워드 셀렉트 핀
+                      sd=spk_sd_pin,     # 데이터 핀
+                      mode=I2S.TX,       # 송신 모드 (스피커)
+                      bits=BITS,
+                      format=I2S.MONO,
+                      rate=SAMPLE_RATE,
+                      ibuf=4096)
+        
+        # 청크 단위로 재생 (메모리 효율)
+        chunk_size = 1024
+        for i in range(0, len(audio_buffer), chunk_size):
+            chunk = audio_buffer[i:i+chunk_size]
+            speaker.write(chunk)
+        
+        # 마지막 데이터가 재생될 시간 확보
+        time.sleep(0.1)
+        speaker.deinit()
+        print("Done")
+        
+    except Exception as e:
+        print(f"Play error: {e}")
+    
+    # ========================================
+    # 정리 작업
+    # ========================================
+    del audio_buffer      # 대용량 버퍼 삭제
+    gc.collect()          # 메모리 정리
+    set_led(False)        # LED 끄기
+
+# ============================================================
+# 메인 프로그램
+# ============================================================
+def main():
+    """
+    메인 루프: 시스템 정보 표시, SD 카드 초기화, 버튼 입력 대기
+    """
+    # 시스템 정보 출력
+    print("\n" + "="*50)
+    print(" High Quality Audio Recorder/Player")
+    print("="*50)
+    print(f" Sample Rate: {SAMPLE_RATE} Hz")
+    print(f" Bit Depth: {BITS}-bit")
+    print(f" Channels: {CHANNELS} (Mono)")
+    print(f" Volume Boost: {VOLUME_BOOST}x")
+    print(f" Max Record: {MAX_SECONDS} seconds")
+    print("="*50)
+    
+    # SD 카드 초기화
+    if not init_sd_card():
+        print("SD Card Error - Check connection")
+        return
+    
+    # 모든 준비 완료 메시지
+    print("\nSD Card Ready")
+    print("Microphone Ready")
+    print("Speaker Ready")
+    print("\nPress and HOLD button to record")
+    print("Release button to stop and play")
+    print("Press Ctrl+C to exit\n")
+    
+    # ========================================
+    # 메인 이벤트 루프
+    # ========================================
+    while True:
+        # 버튼이 눌렸는지 확인 (LOW = 눌림)
+        if button.value() == 0:
+            record_and_play()           # 녹음 및 재생 실행
+            print("\nReady for next recording\n")
+        
+        # 50ms 대기 (CPU 부하 방지 및 디바운싱)
+        time.sleep(0.05)
+
+# ============================================================
+# 프로그램 진입점
+# ============================================================
+if __name__ == "__main__":
+    try:
+        main()                    # 정상 실행
+    except KeyboardInterrupt:     # Ctrl+C로 종료
+        print("\n\nProgram stopped")
+        set_led(False)            # LED 끄기
